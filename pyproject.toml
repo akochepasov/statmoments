@@ -33,6 +33,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Image Processing",
@@ -42,13 +43,12 @@ classifiers = [
 ]
 
 # scipy is a build requirement because _native.pxd cimports scipy.linalg.cython_blas.
-# The upper bound keeps the manylinux2014 build container on binary scipy wheels.
 [build-system]
 requires = [
     "setuptools>=77",
     "Cython>=3.0.10,<4",
-    "numpy>=1.22.0,<2",
-    "scipy>=1.8,<1.17",
+    "numpy>=2.0,<2.3",
+    "scipy>=1.15,<1.16",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -60,8 +60,8 @@ test = [
 ]
 
 gpu = [
-    "cupy-cuda12x",
-    "nvmath-python"
+    "cupy-cuda12x>=14.0,<15",
+    "nvmath-python[cu12]>=1.0,<2",
 ]
 
 # Development dependencies
