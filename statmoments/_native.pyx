@@ -130,6 +130,41 @@ def dsbmv(A, x, y, alpha = 1.0, beta = 0.0, uplo = b'L', k = 0, lda = 1, incx = 
 @cython.cfunc
 @cython.inline
 @cython.returns(cython.void)
+@cython.locals(x='double[:]', y='double[::1]', alpha=cython.double)
+def daxpy_strided(x, y, alpha):
+  """ y += alpha * x, where x may have an arbitrary stride """
+  cython.declare(n=cython.int, incx=cython.int, incy=cython.int)
+  n = cython.cast(cython.int, min(x.shape[0], y.shape[0]))
+  incy = 1
+  if cython.compiled:
+    incx = cython.cast(cython.int, x.strides[0] // cython.sizeof(cython.double))
+    cython_blas.daxpy(cython.address(n), cython.address(alpha),
+                      cython.address(x[0]), cython.address(incx), cython.address(y[0]), cython.address(incy))
+  else:
+    scipy_blas.daxpy(np.ascontiguousarray(x), y, n, alpha)
+
+@cython.cfunc
+@cython.inline
+@cython.returns(cython.void)
+@cython.locals(A='double[::1]', x='double[:]', y='double[::1]', alpha=cython.double)
+def dsbmv_strided(A, x, y, alpha):
+  """ y += alpha * A * x, where A is a diagonal matrix and x may have an arbitrary stride """
+  cython.declare(n=cython.int, k=cython.int, lda=cython.int, incx=cython.int, incy=cython.int)
+  cython.declare(beta=cython.double, uplo=cython.char)
+  n = cython.cast(cython.int, min(A.shape[0], x.shape[0], y.shape[0]))
+  k, lda, incy, beta, uplo = 0, 1, 1, 1.0, b'L'
+  if cython.compiled:
+    incx = cython.cast(cython.int, x.strides[0] // cython.sizeof(cython.double))
+    cython_blas.dsbmv(cython.address(uplo), cython.address(n), cython.address(k),
+                      cython.address(alpha), cython.address(A[0]), cython.address(lda),
+                      cython.address(x[0]), cython.address(incx),
+                      cython.address(beta), cython.address(y[0]), cython.address(incy))
+  else:
+    dsbmv(A, np.ascontiguousarray(x), y, alpha, beta)
+
+@cython.cfunc
+@cython.inline
+@cython.returns(cython.void)
 @cython.locals(A='double[:,::1]', x='double[::1]', y='double[::1]', alpha=cython.double,
                incx=cython.int, incy=cython.int)
 def dger(A, x, y, alpha=1.0, incx = 1, incy = 1):
@@ -421,113 +456,64 @@ def _rmoms2cmoms1D(M, moment, tmpbuf):
     dsbmv(M0p[p % 2], M[p - 1], terms, (-1.0) ** (k - p) * (k - p), 1.0)
     dsbmv(M[0], terms, M[k - 1], 1.0, 1.0)
 
-def _rmoms2cmoms2D_general(raw, ave, n, k, l, i, j):
-  """Convert raw co-moments to central co-moments in a general fashion"""
-  ave_i = ave[i]  # i is a scalar
-  ave_j = ave[j]  # j is a slice such that indices (j, j) join at the diagonal!
-
-  com = (-1) ** (k + l) * (1 - k - l) * n * ave_i ** k * ave_j ** l
-
-  for p in range(2, k + 1):
-    edge_val = raw[0, :, p - 2, :][i, i]
-    com += (-1) ** (k + l - p) * binom(k, p) * edge_val * ave_j ** l * ave_i ** (k - p)
-
-  for q in range(2, l + 1):
-    edge_val = raw[0, :, q - 2, :][j, j].diagonal()
-    com += (-1) ** (k + l - q) * binom(l, q) * edge_val * ave_i ** k * ave_j ** (l - q)
-
-  for p in range(1, k + 1):
-    for q in range(1, l + 1):
-      Mpq = raw[p - 1, :, q - 1, :][i, j] if p <= q else raw[q - 1, :, p - 1, :][j, i]
-      com += (-1) ** (k + l - p - q) * binom(k, p) * binom(l, q) * Mpq * ave_i ** (k - p) * ave_j ** (l - q)
-
-  return com
+@cython.cfunc
+@cython.inline
+@cython.returns(cython.double)
+@cython.locals(n=cython.int, k=cython.int, t=cython.int, res=cython.double)
+def _binom(n, k):
+  res = 1.0
+  for t in range(1, k + 1):
+    # Exact: every intermediate value is an integer binomial
+    res = res * (n - k + t) / t
+  return res
 
 @cython.cfunc
-@cython.locals(n=cython.double, lm=cython.int, rm=cython.int, i=cython.int)
-def _rmoms2cmoms2D(raw, ave, n, lm, rm, i, j):
-  """Convert raw co-moments to central co-moments
+@cython.inline
+@cython.returns(cython.double)
+@cython.locals(e=cython.int)
+def _sign(e):
+  return -1.0 if e & 1 else 1.0
 
-  This coversion is optimized for a few co-moments, e.(1, 1) and (2, 2).
-  Others are calculated more slowly in a general fashion"""
+@cython.cfunc
+@cython.returns(cython.void)
+@cython.locals(raw='double[:, :, :, :]', ave_pows='double[:, ::1]', sums='double[:, ::1]',
+               n=cython.double, lm=cython.int, rm=cython.int, i=cython.int, out='double[::1]')
+def _rmoms2cmoms2D(raw, ave_pows, sums, n, lm, rm, i, out):
+  """Convert raw co-moments to central co-moments with BLAS, out = E[(X_i - mu_i)^lm (X_j - mu_j)^rm] for j >= i
 
+  raw      - 4D tensor of raw co-moments, raw[p - 1, i, q - 1, j] = sum x_i^p x_j^q, the upper triangle is filled
+  ave_pows - powers of the means, ave_pows[t] = mu^t, including t = 0
+  sums     - power sums, sums[t - 2] = sum x^t for t >= 2
+  """
+  cython.declare(p=cython.int, q=cython.int, sc=cython.double, ai=cython.double, inv_n=cython.double)
+  cython.declare(Pj='double[::1]', Mpq='double[:]')
   inv_n = 1.0 / n
-  ave_i = ave[i]  # i is a scalar
-  ave_j = ave[j]  # j is a slice such that indices (j, j) join at the diagonal!
+  out[:] = 0.0
 
-  # Expressions for conversions raw moments to central moments in the
-  # Horner representation auto-generated with sympy, group order (mu_j, mu_i)
-  if False:
-    pass # Unifies formatting idents for cases
-  elif lm == 1 and rm == 1:  # E(X Y)
-    M_11 = raw[0, :, 0, :]   # 0
-    m = M_11[i, j] - n * ave_i * ave_j
-  elif lm == 1 and rm == 2:  # E(X YY)
-    M_11 = raw[0, :, 0, :]   # 0
-    M_12 = raw[0, :, 1, :]
-    m = ave_j * (2 * n * ave_i * ave_j - 2 * M_11[i, j]) \
-        - ave_i * M_11[j, j].diagonal() \
-        + M_12[i, j]
-  elif lm == 2 and rm == 1:  # E(XX Y)
-    # Mirrored (1, 2): the lower half of the non-symmetric block M_12 holds sum x_i^2 x_j
-    M_11 = raw[0, :, 0, :]   # 0
-    M_12 = raw[0, :, 1, :]
-    m = ave_i * (2 * n * ave_i * ave_j - 2 * M_11[i, j]) \
-        - ave_j * M_11[i, i] \
-        + M_12[j, i]
-  elif lm == 1 and rm == 3:  # E(X YYY)
-    M_11 = raw[0, :, 0, :]   # 0
-    M_12 = raw[0, :, 1, :]
-    M_13 = raw[0, :, 2, :]
-    m = ave_j * (3 * ave_i * M_11[j, j].diagonal() - 3 * M_12[i, j] \
-                + ave_j * (3 * M_11[i, j] - 3 * n * ave_i * ave_j)) \
-        - ave_i * M_12[j, j].diagonal() \
-        + M_13[i, j]
-  elif lm == 3 and rm == 1:  # E(XXX Y)
-    M_11 = raw[0, :, 0, :]   # 0
-    M_12 = raw[0, :, 1, :]
-    M_13 = raw[0, :, 2, :]
-    m = ave_i * (3 * ave_j * M_11[i, i] - 3 * M_12[j, i] \
-                + ave_i * (3 * M_11[i, j] - 3 * n * ave_i * ave_j)) \
-        - ave_j * M_12[i, i] \
-        + M_13[j, i]
-  elif lm == 2 and rm == 2:  # E(XX YY)
-    M_11 = raw[0, :, 0, :]   # 0
-    M_12 = raw[0, :, 1, :]
-    M_22 = raw[1, :, 1, :]   # 1
-    m = ave_j * (4 * ave_i * M_11[i, j] - 2 * M_12[j, i] \
-                + ave_j * (M_11[i, i] - 3 * n * ave_i * ave_i)) \
-        + ave_i * (ave_i * M_11[j, j].diagonal() - 2 * M_12[i, j]) \
-        + M_22[i, j]
-  elif lm == 4 and rm == 4:  # E(XXXX YYYY)
-    M_11 = raw[0, :, 0, :]   # 0
-    M_12 = raw[0, :, 1, :]
-    M_13 = raw[0, :, 2, :]
-    M_14 = raw[0, :, 3, :]
-    M_22 = raw[1, :, 1, :]   # 1
-    M_23 = raw[1, :, 2, :]
-    M_24 = raw[1, :, 3, :]
-    M_33 = raw[2, :, 2, :]   # 2
-    M_34 = raw[2, :, 3, :]
-    M_44 = raw[3, :, 3, :]   # 3
-    m = ave_j * (-4 * M_34[j, i] \
-                + ave_i * (16 * M_33[i, j] \
-                          + ave_i * (-24 * M_23[i, j] + ave_i * (-4 * ave_i * M_12[j, j].diagonal() + 16 * M_13[i, j]))) \
-                + ave_j * (6 * M_24[j, i] \
-                          + ave_i * (-24 * M_23[j, i] \
-                                    + ave_i * (36 * M_22[i, j] \
-                                              + ave_i * (6 * ave_i * M_11[j, j].diagonal() - 24 * M_12[i, j]))) \
-                          + ave_j * (-4 * M_14[j, i] \
-                                    + ave_i * (16 * M_13[j, i] + ave_i * (16 * ave_i * M_11[i, j] - 24 * M_12[j, i])) \
-                                    + ave_j * (M_13[i, i] \
-                                              + ave_i * (-4 * M_12[i, i] + ave_i * (6 * M_11[i, i] - 7* n * ave_i ** 2)))))) \
-        + ave_i * (-4 * M_34[i, j] + ave_i * (6 * M_24[i, j] + ave_i * (ave_i * M_13[j, j].diagonal() - 4 * M_14[i, j]))) \
-        + M_44[i, j]
-  else:
-    m = _rmoms2cmoms2D_general(raw, ave, n, lm, rm, i, j)
+  # Terms proportional to the means only
+  sc = _sign(lm + rm) * (1 - lm - rm) * n * ave_pows[lm, i]
+  for p in range(2, lm + 1):
+    sc += _sign(lm + rm - p) * _binom(lm, p) * sums[p - 2, i] * ave_pows[lm - p, i]
+  daxpy_strided(ave_pows[rm, i:], out, sc * inv_n)
 
-  m *= inv_n
-  return m
+  # Terms with the power sums of the right variable
+  ai = ave_pows[lm, i]
+  for q in range(2, rm + 1):
+    sc = _sign(lm + rm - q) * _binom(rm, q) * ai * inv_n
+    if q == rm:
+      daxpy_strided(sums[q - 2, i:], out, sc)
+    else:
+      dsbmv_strided(ave_pows[rm - q, i:], sums[q - 2, i:], out, sc)
+
+  # Terms with the mixed raw co-moments; the lower half of the blocks holds the mirrored ones
+  for p in range(1, lm + 1):
+    for q in range(1, rm + 1):
+      Mpq = raw[p - 1, i, q - 1, i:] if p <= q else raw[q - 1, i:, p - 1, i]
+      sc = _sign(lm + rm - p - q) * _binom(lm, p) * _binom(rm, q) * ave_pows[lm - p, i] * inv_n
+      if q == rm:
+        daxpy_strided(Mpq, out, sc)
+      else:
+        dsbmv_strided(ave_pows[rm - q, i:], Mpq, out, sc)
 
 
 class _bivar_sum_base(_AccBase):
@@ -662,6 +648,7 @@ class _bivar_sum_base(_AccBase):
     retm = self._retm
     tr_len, cl_len = self.trace_len, self._accs.shape[0]
     ma, min_cnt = self.moment, self.acc_min_count
+    maxdeg = int(np.max(moments))
 
     for ii in range(cl_len):
       n0, n1 = self.counts(ii)
@@ -682,25 +669,35 @@ class _bivar_sum_base(_AccBase):
           retm[_i, :len(moments[0])] = 0.0
           continue
 
-        # The left and the right degree of the product terms, e.g. xi^1 * xj^3
         inv_nn = 1.0 / nn
+        raw = raw0 if _i == 0 else raw1
+        acc = acc0 if _i == 0 else acc1
+
+        # Powers of the means and power sums shared by all rows and co-moments
+        ave = inv_nn * acc[0, 1: 1 + tr_len]
+        ave_pows = np.empty((maxdeg + 1, tr_len), dtype=np.float64)
+        ave_pows[0] = 1.0
+        for t in range(1, maxdeg + 1):
+          np.multiply(ave_pows[t - 1], ave, out=ave_pows[t])
+
+        sums = np.empty((max(maxdeg - 1, 1), tr_len), dtype=np.float64)
+        for t in range(2, maxdeg + 1):
+          sums[t - 2] = raw[0, :, t - 2, :].diagonal()
+
+        if normalize:
+          sd = np.sqrt(inv_nn * raw[0, :, 0, :].diagonal() - ave * ave)
+
+        # The left and the right degree of the product terms, e.g. xi^1 * xj^3
         for jj, (lm, rm) in enumerate(zip(*moments)):
-          raw = raw0 if _i == 0 else raw1
-          acc = acc0 if _i == 0 else acc1
           kfrom = 0
           for i in range(tr_len):
-            j = slice(i, tr_len)
             kto = _block_index(tr_len, kfrom, i)
             k = slice(kfrom, kto)
             kfrom = kto
-            m1 = inv_nn * acc[0, 1: 1 + tr_len]
-            retm[_i, jj, k] = _rmoms2cmoms2D(raw, m1, nn, lm, rm, i, j)
+            _rmoms2cmoms2D(raw, ave_pows, sums, nn, lm, rm, i, retm[_i, jj, k])
 
             if (lm + rm) >= 3 and normalize:
-              m2 = inv_nn * raw[0, :, 0, :].diagonal()
-              m1 = inv_nn * acc[0, 1: 1 + tr_len]
-              sd = np.sqrt(m2 - m1 * m1)
-              retm[_i, jj, k] /= sd[i] ** lm * sd[j] ** rm
+              retm[_i, jj, k] /= sd[i] ** lm * sd[i:] ** rm
 
       yield self._retm[:, :len(moments[0])]
 
