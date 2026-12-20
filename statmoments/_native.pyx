@@ -7,7 +7,6 @@ import atexit
 import cython
 import numpy as np
 import scipy.linalg.blas as scipy_blas
-from scipy.special import binom
 
 # DEBUG flag
 USE_DEBUG = False
@@ -73,6 +72,25 @@ def _release_cached_cublas_handle():
 
 if USE_GPU:
   atexit.register(_release_cached_cublas_handle)
+
+
+################################ LOCAL HELPERS ################################
+@cython.cfunc
+@cython.returns(cython.Py_ssize_t)
+@cython.locals(tr_len=cython.Py_ssize_t, kfrom=cython.Py_ssize_t, i=cython.Py_ssize_t)
+def _block_index(tr_len, kfrom, i):
+  return kfrom + tr_len - i
+
+@cython.cfunc
+@cython.inline
+@cython.returns(cython.double)
+@cython.locals(n=cython.int, k=cython.int, t=cython.int, res=cython.double)
+def _binom(n, k):
+  res = 1.0
+  for t in range(1, k + 1):
+    # Exact: every intermediate value is an integer binomial
+    res = res * (n - k + t) / t
+  return res
 
 
 ################################ BLAS INTEROP ################################
@@ -357,14 +375,6 @@ def dgemm(A, B, C, transa=b'N', transb=b'N', alpha=1.0, beta=1.0):
     nvmath_cublas.set_pointer_mode(hndl, orig_mode)
 
 
-################################ LOCAL HELPERS ################################
-@cython.cfunc
-@cython.returns(cython.Py_ssize_t)
-@cython.locals(tr_len=cython.Py_ssize_t, kfrom=cython.Py_ssize_t, i=cython.Py_ssize_t)
-def _block_index(tr_len, kfrom, i):
-  return kfrom + tr_len - i
-
-
 ############################### COMMON CLASS ##################################
 class _AccBase(ABC):
   def __init__(self, tr_len, cl_len, moment=2, normalize=True, **kwargs):
@@ -446,26 +456,15 @@ def _rmoms2cmoms1D(M, moment, tmpbuf):
     terms[:] = 0.0
     M0p[(k + 1) % 2, :] = 1.0
     for p in range(k - 1, 1, -1):
-      # terms += (-1) ** (k - p) * binom(k, p) * M[p - 1] * M0p[p % 2]
+      # terms += (-1) ** (k - p) * _binom(k, p) * M[p - 1] * M0p[p % 2]
       # M0p[(p + 1)%2, :] = M[0] * M0p[p % 2]
-      dsbmv(M0p[p % 2], M[p - 1], terms, (-1.0) ** (k - p) * binom(k, p), 1.0)
+      dsbmv(M0p[p % 2], M[p - 1], terms, (-1.0) ** (k - p) * _binom(k, p), 1.0)
       dsbmv(M[0], M0p[p % 2], M0p[(p + 1) % 2], 1.0)
     p = 1
     # terms += (-1) ** (k - p) * (k - p) * M[p - 1] * M0p[p % 2]
     # M[k - 1] += M[0] * terms
     dsbmv(M0p[p % 2], M[p - 1], terms, (-1.0) ** (k - p) * (k - p), 1.0)
     dsbmv(M[0], terms, M[k - 1], 1.0, 1.0)
-
-@cython.cfunc
-@cython.inline
-@cython.returns(cython.double)
-@cython.locals(n=cython.int, k=cython.int, t=cython.int, res=cython.double)
-def _binom(n, k):
-  res = 1.0
-  for t in range(1, k + 1):
-    # Exact: every intermediate value is an integer binomial
-    res = res * (n - k + t) / t
-  return res
 
 @cython.cfunc
 @cython.inline
@@ -798,24 +797,24 @@ def update_moments(acc2d, acc1d, n1, moment, traces):
 
       for p in range(k - 1, -1, -1):
         for q in range(l - 1, -1, -1):
-          da = binom(k + 1, p + 1) * binom(l + 1, q + 1)
+          da = _binom(k + 1, p + 1) * _binom(l + 1, q + 1)
           acc2d[k, :, l, :] += da * acc2d[p, :, q, :] * np.outer(delta[k - p - 1], delta[l - q - 1])
 
       for p in range(k - 1, -1, -1):
-        acc2d[k, :, l, :] += acc2d[p, :, l, :] * (binom(k + 1, p + 1) * delta[k - p - 1, :, np.newaxis])
+        acc2d[k, :, l, :] += acc2d[p, :, l, :] * (_binom(k + 1, p + 1) * delta[k - p - 1, :, np.newaxis])
       for q in range(l - 1, -1, -1):
-        acc2d[k, :, l, :] += acc2d[k, :, q, :] * (binom(l + 1, q + 1) * delta[l - q - 1, np.newaxis, :])
+        acc2d[k, :, l, :] += acc2d[k, :, q, :] * (_binom(l + 1, q + 1) * delta[l - q - 1, np.newaxis, :])
 
       if k > 0:
         temp_diag[:] = np.diag(acc2d[k - 1, :, 0, :])
         for p in range(k - 1, 0, -1):
-          temp_diag += np.diag(acc2d[p - 1, :, 0, :]) * (binom(k + 1, p + 1) * delta[k - p - 1])
+          temp_diag += np.diag(acc2d[p - 1, :, 0, :]) * (_binom(k + 1, p + 1) * delta[k - p - 1])
         acc2d[k, :, l, :] += np.outer(temp_diag, delta[l])
 
       if l > 0:
         temp_diag[:] = np.diag(acc2d[0, :, l - 1, :])
         for q in range(l - 1, 0, -1):
-          temp_diag += np.diag(acc2d[0, :, q - 1, :]) * (binom(l + 1, q + 1) * delta[l - q - 1])
+          temp_diag += np.diag(acc2d[0, :, q - 1, :]) * (_binom(l + 1, q + 1) * delta[l - q - 1])
         acc2d[k, :, l, :] += np.outer(delta[k], temp_diag)
 
       acc2d[k, :, l, :] += n1 * np.outer(delta[k], delta[l])
