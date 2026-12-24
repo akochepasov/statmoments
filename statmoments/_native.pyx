@@ -744,12 +744,15 @@ class bivar_sum_detrend(_bivar_sum_base):
         cl_copy = np.vstack((self._cbuf, cl_copy[len(cl_part):]))
         self._dbuf = np.mean(self._dbuf, axis=0)
         self._cbuf = None
-    super().update(tr_copy - self._dbuf, cl_copy)
+    # Avoid subtracting empty buffer
+    tr_copy = tr_copy - self._dbuf if self._dbuf.ndim == 1 else tr_copy
+    super().update(tr_copy, cl_copy)
 
   def _moments(self, moments, normalize):
     m1idx = [i for i, m in enumerate(moments) if m == 1]
     has_m1 = len(m1idx) != 0
-    dbuf = self._dbuf if len(self._dbuf) > 0 else 0
+    # The offset is a 1D mean only after detrending; before that, _dbuf holds raw buffered traces
+    dbuf = self._dbuf if self._dbuf.ndim == 1 else 0
     for res in super()._moments(moments, normalize):
       if has_m1:
         # Restore offset if mean requested
@@ -1418,16 +1421,19 @@ class univar_sum_detrend(univar_sum):
         cl_copy = np.vstack((self._cbuf, cl_copy[len(cl_part):]))
         self._dbuf = np.mean(self._dbuf, axis=0)
         self._cbuf = None
-    super().update(tr_copy - self._dbuf, cl_copy)
+    # Avoid subtracting empty buffer
+    tr_copy = tr_copy - self._dbuf if self._dbuf.ndim == 1 else tr_copy
+    super().update(tr_copy, cl_copy)
 
   def _moments(self, moments, normalize):
     m1idx = [i for i, m in enumerate(moments) if m == 1]
     has_m1 = len(m1idx) != 0
-    dbuf_nonempty = len(self._dbuf) != 0
+    # The offset is a 1D mean only after detrending; before that, _dbuf holds raw buffered traces
+    dbuf = self._dbuf if self._dbuf.ndim == 1 else 0
     for res in super()._moments(moments, normalize):
-      if has_m1 and dbuf_nonempty:
+      if has_m1:
         # Restore offset if mean requested
-        res[:, m1idx] += self._dbuf
+        res[:, m1idx] += dbuf
       yield res
 
 
