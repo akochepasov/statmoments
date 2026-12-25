@@ -2,6 +2,10 @@ use_debug, use_pyrex = False, False  # Deployment through wheels
 # use_debug, use_pyrex = False, True   # cython code is compiled on import
 # use_debug, use_pyrex = True, False   # cython code is interpreted
 
+import os as _os
+if _os.environ.get("STATMOMENTS_INTERPRET_PYX") == "1":  # cython code is interpreted (used by CI)
+  use_debug, use_pyrex = True, False
+
 assert not (use_debug and use_pyrex), "Flags use_debug and use_pyrex cannot be True simultaneously"
 
 if use_pyrex:
