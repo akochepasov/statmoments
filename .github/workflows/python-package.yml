@@ -67,7 +67,8 @@ jobs:
           retention-days: 14
 
   # Compile from the sdist on a clean interpreter, as pip does on platforms without wheels.
-  # Linux wheels are fully tested below, so Linux only checks that the sdist builds and imports.
+  # Linux wheels are fully tested below; here the compiled sdist is smoke-tested
+  # the full suite runs against the interpreted (uncompiled) _native.pyx.
   test-sdist:
     name: sdist ${{ matrix.python-version }} on ${{ matrix.os }}
     needs: build-sdist
@@ -98,17 +99,20 @@ jobs:
           pip install "$(ls dist/*.tar.gz)[test]"
 
       - name: Smoke test installed package
-        if: ${{ !matrix.full-tests }}
         run: |
           cd "${RUNNER_TEMP}"
           python -c "import statmoments, statmoments.univar as uv; uv.Univar(4, 2, moment=2)"
 
-      - name: Run tests on installed package
-        if: ${{ matrix.full-tests }}
+      # Runs _native.pyx as plain Python to cover the pure-Python path
+      - name: Run full tests with interpreted pyx
+        env:
+          STATMOMENTS_INTERPRET_PYX: '1'
         run: |
-          mkdir -p "${RUNNER_TEMP}/sdist-test"
-          cd "${RUNNER_TEMP}/sdist-test"
-          python -m pytest -n auto --dist loadfile --pyargs statmoments.tests
+          mkdir "${RUNNER_TEMP}/sdist-src"
+          tar -xzf dist/*.tar.gz -C "${RUNNER_TEMP}/sdist-src" --strip-components=1
+          cd "${RUNNER_TEMP}/sdist-src"
+          pip install -r requirements.txt "Cython>=3.0.10,<4" pytest pytest-xdist
+          python -m pytest -n auto --dist loadfile statmoments/tests
 
   # Wheels: one cibuildwheel run per OS builds every Python listed in pyproject.toml
   build-wheels:
